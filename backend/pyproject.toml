@@ -8,7 +8,10 @@ authors = [
 ]
 requires-python = ">=3.15"
 dependencies = [
+    "beautifulsoup4>=4.15.0",
     "feedparser>=6.0.14",
+    "google-genai>=3.6.1",
+    "python-dotenv>=1.2.4",
 ]
 
 [project.scripts]
