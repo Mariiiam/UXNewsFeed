@@ -1,12 +1,16 @@
 import feedparser
 from datetime import datetime, timedelta, timezone
-#from google import genai
+from google import genai
 from bs4 import BeautifulSoup
-
+from pathlib import Path
+from dotenv import load_dotenv
+import json
 
 ai_model = "gemini-4-hydrogen"
 
-LOOKBACK_DAYS = 7 # amount of days the entries refresh
+load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
+
+LOOKBACK_DAYS = 14 # amount of days the entries refresh
 MAX_SUMMARY_CHARS = 300 # maximum length of a summary
 MAX_PER_FEEDS = 5 # maximum number of feed entries that are used for the prompt
 
@@ -20,13 +24,13 @@ feeds = {
     "Google Developers Tools": "https://blog.google/innovation-and-ai/technology/developers-tools/rss/"
 }
 
-"""Strip HTML tags and collapse whitespace, returning plain text."""
 def html_to_text(html:str) -> str:
+    """Strip HTML tags and collapse whitespace, returning plain text."""
     soup = BeautifulSoup(html, "html.parser")
     return " ".join(soup.get_text(separator=" ").split())
 
-"""Return the entry's summary (or content as fallback) as plain text, or None."""
 def get_summary(entry) -> str | None:
+    """Return the entry's summary (or content as fallback) as plain text, or None."""
     detail = entry.get("summary_detail")
     if detail and detail.get("value"):
         return html_to_text(detail["value"])
@@ -40,19 +44,36 @@ def get_summary(entry) -> str | None:
     
     return None
 
-"""Fetch recent entries from multiple RSS/Atom feeds, newest first.
+def shorten_text(text:str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
+    """Shortens text to max_chars, preferably to the end of a sentence."""
+    if len(text) <= max_chars:
+        return text
+
+    cut = text[:max_chars]
+
+    #Find the end of the last sentence
+    last_end = max(cut.rfind("."), cut.rfind("!"), cut.rfind("?"))
+
+    if last_end > max_chars * 0.5:
+        return cut[:last_end + 1]
+    
+    return cut.rsplit(" ", 1)[0] + "..."
+
+def fetch_feeds(feed_sources: dict[str, str]) -> list[dict]:
+    """Fetch recent entries from multiple RSS/Atom feeds, newest first.
 
     Entries older than LOOKBACK_DAYS are dropped. Entries with no
     published or updated date are skipped, since their age can't be
     determined.
-"""
-def fetch_feeds(feed_sources: dict[str]) -> list[dict]:
+
+    Only MAX_PER_FEED entries per feed.
+    """
     cutoff = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)
-    recent_entries = []
-    count = 0
+    all_entries = []
     
     for source_name, feed_url in feed_sources.items():
         parsed_feed = feedparser.parse(feed_url)
+        recent_entries = []
 
         for entry in parsed_feed.entries:
             parsed_date = entry.get("published_parsed") or entry.get("updated_parsed")
@@ -68,24 +89,91 @@ def fetch_feeds(feed_sources: dict[str]) -> list[dict]:
                 "tag": source_name,
                 "link": entry.get("link", ""),
                 "date": entry_date.isoformat(),
-                "summary": get_summary(entry)
+                "summary": shorten_text(get_summary(entry) or "")
             }
             recent_entries.append(item)
-    recent_entries.sort(key=lambda x: x["date"], reverse=True)
-    return recent_entries
+        
+        recent_entries.sort(key=lambda x: x["date"], reverse=True)
+        all_entries.extend(recent_entries[:MAX_PER_FEEDS])
+    
+    all_entries.sort(key=lambda x: x["date"], reverse=True)
 
-# def recommend_read(model: str, input:str) -> str:
-#     client = genai.Client()
+    return all_entries
 
-#     interaction = client.interactions.create(
-#         model= model,
-#         input = input
-#     )
+def build_entries_text(entries: list[dict]) -> str:
+    """Converts entries list in text for the LLM input"""
+    blocks = []
+    for i, e in enumerate(entries, start=1):
+        blocks.append(
+            f"[{i}] {e['title']}\n"
+            f"Source: {e['tag']}\n"
+            f"Link: {e['link']}\n"
+            f"Summary: {e['summary']}\n"
+        )
+    return "\n\n".join(blocks)
 
-#     return interaction.output_text
+def build_prompt(entries: list[dict]) -> str:
+    entries_text = build_entries_text(entries)
+    return f"""You are an assistant for UX designers. Below, you will find recent blog posts from various sources.
+
+    Tasks:
+    Summarize the topics relevant to UX/UI design in 5 to 8 sentences in German.
+    Select 2 to 3 entries as recommended reading. For each, provide the title, the link, and a one-sentence rationale.
+    Important: 
+    - Content from general sources is also of interest, provided it is relevant to UX. Do not automatically favor UX-specific sources.
+    - Exclusively use titles and links from the list below. Do not make anything up.
+    - Ignore content that has no connection to UX.
+    Respond ONLY as JSON in this format:
+    {{
+    "summary": "...",
+    "recommendations": [
+        {{"title": "...", "link": "...", "reason": "..."}}
+    ]
+    }}
+
+    Entries:
+    {entries_text}
+    """
+
+def recommend_read(entries: list[dict]) -> dict | None:
+    """Sends entries to Gemini and returns response as dictionary."""
+    client = genai.Client()
+
+    try:
+        interaction = client.interactions.create(
+            model=ai_model,
+            input=build_prompt(entries),
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+            }
+        )
+        return json.loads(interaction.text) #returns python dictionary
+    
+    except Exception as e:
+        print(e)
+        return None
 
 def main():
-    fetch_feeds(feeds)
+    feed_entries = fetch_feeds(feeds)
+    print(f"{len(feed_entries)} entries found.")
+
+    if not feed_entries:
+        print("No entries found.")
+        return
+    
+    ai_result = recommend_read(feed_entries)
+
+    output = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "entries": feed_entries,
+        "ai": ai_result
+    }
+    
+    with open("feed_result.json", "w", encoding="utf-8") as f:
+        json.dump(output, f, ensure_ascii=False, indent=2)
+
+    print("Saved in feed_result.json")
 
 if __name__ == "__main__":
     main()
