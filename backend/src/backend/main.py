@@ -1,12 +1,13 @@
 import feedparser
 from datetime import datetime, timedelta, timezone
 from google import genai
+from google.genai import types
 from bs4 import BeautifulSoup
 from pathlib import Path
 from dotenv import load_dotenv
 import json
 
-ai_model = "gemini-4-hydrogen"
+ai_model = "gemini-3.5-flash-lite"
 
 load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
 
@@ -59,6 +60,19 @@ def shorten_text(text:str, max_chars: int = MAX_SUMMARY_CHARS) -> str:
     
     return cut.rsplit(" ", 1)[0] + "..."
 
+def time_ago(iso_string: str) -> str:
+    """Convert an ISO 8601 timestamp (with timezone) into a relative time string."""
+    dt = datetime.fromisoformat(iso_string)
+    seconds = int((datetime.now(timezone.utc) - dt).total_seconds())
+
+    if seconds < 60:
+        return "just now"
+
+    for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
+        if seconds >= size:
+            n = seconds // size
+            return f"{n} {unit}{'s' if n != 1 else ''} ago"
+
 def fetch_feeds(feed_sources: dict[str, str]) -> list[dict]:
     """Fetch recent entries from multiple RSS/Atom feeds, newest first.
 
@@ -88,7 +102,7 @@ def fetch_feeds(feed_sources: dict[str, str]) -> list[dict]:
                 "title": entry.get("title", ""),
                 "tag": source_name,
                 "link": entry.get("link", ""),
-                "date": entry_date.isoformat(),
+                "date": time_ago(entry_date.isoformat()),
                 "summary": shorten_text(get_summary(entry) or "")
             }
             recent_entries.append(item)
@@ -136,8 +150,15 @@ def build_prompt(entries: list[dict]) -> str:
     """
 
 def recommend_read(entries: list[dict]) -> dict | None:
-    """Sends entries to Gemini and returns response as dictionary."""
-    client = genai.Client()
+    """Sends entries to Gemini and returns response as dictionary.
+    Tries four attempts if server is currently unavailable. """
+    client = genai.Client(
+        http_options=types.HttpOptions(
+            retry_options=types.HttpRetryOptions(
+                attempts=4
+            )
+        )
+    )
 
     try:
         interaction = client.interactions.create(
@@ -148,7 +169,7 @@ def recommend_read(entries: list[dict]) -> dict | None:
                 "mime_type": "application/json",
             }
         )
-        return json.loads(interaction.text) #returns python dictionary
+        return json.loads(interaction.output_text) #returns python dictionary
     
     except Exception as e:
         print(e)
